@@ -18,6 +18,7 @@ import KitTab from './pages/shop/KitTab'
 import TeamTab from './pages/shop/TeamTab'
 import SettingsTab from './pages/shop/SettingsTab'
 import ForShops from './pages/ForShops'
+import Faq from './pages/Faq'
 import ShopSignup from './pages/ShopSignup'
 import AdminShops from './pages/admin/AdminShops'
 import IntakeDebug from './pages/dev/IntakeDebug'
@@ -47,6 +48,7 @@ function App() {
                 <Route path="team" element={<TeamTab />} />
                 <Route path="settings" element={<SettingsTab />} />
               </Route>
+              <Route path="/faq" element={<Faq />} />
               <Route path="/for-shops" element={<ForShops />} />
               <Route path="/for-shops/signup" element={<ShopSignup />} />
               <Route path="/admin/shops" element={<AdminShops />} />

@@ -7,6 +7,7 @@ import {
 } from './schemas.ts'
 import { INTERVIEWER_PROMPT } from './prompts/interviewer.ts'
 import { DIAGNOSTICIAN_PROMPT } from './prompts/diagnostician.ts'
+import { buildRetrievalQuery, retrieveSimilarCases } from './diagnosticCorpus.ts'
 
 // Global provided by the Supabase/Deno-Deploy edge runtime for background
 // work that must survive after the Response is returned. The isolate can be
@@ -26,6 +27,7 @@ const SIGNED_URL_TTL_SECONDS = 3600
 const COST_CAP_USD = 0.45
 const LOW_CONFIDENCE_THRESHOLD = 0.6
 const PER_CAUSE_CLAMP = 55
+const RAG_MATCH_COUNT = 5
 const ANTHROPIC_MAX_TOKENS = 4096
 // `temperature` is deprecated/rejected by claude-sonnet-5 — sending it at all
 // causes a 400 (confirmed in production, see d0dc7f1). Do NOT add it back to
@@ -203,6 +205,15 @@ Deno.serve(async (req) => {
     }
 
     const bundle = await fetchIntakeBundle(admin, intakeId)
+
+    // Multimodal grounding: transcribe any audio clips (persisted to
+    // intake_media.text_content so it's a one-time cost) before summarizing,
+    // and collect photo/frame image blocks to attach to the model call. Both
+    // run for every LLM intent so the Interviewer and Diagnostician alike work
+    // from what the media actually contains, not just its existence.
+    await transcribeAudioMedia(admin, openaiKey, bundle.media)
+    const imageBlocks = buildImageBlocks(bundle.media)
+
     const llmPayload = {
       ...payload,
       round: payload.round ?? 1,
@@ -212,6 +223,48 @@ Deno.serve(async (req) => {
         role: m.role,
         content: m.content,
       })),
+    }
+
+    // --- Diagnostician RAG: ground hypotheses in real historical cases ------
+    // Off unless DIAGNOSTIC_RAG_ENABLED=true. Fail-open — any error proceeds
+    // with no cases and never blocks a diagnosis. Cases ride in the user
+    // payload (below), NOT the system prompt, so the large static prompt stays
+    // prompt-cacheable. Only diagnostician intents retrieve; the interviewer
+    // does not. retrievedForTrace is the compact {id, similarity} log written
+    // to llm_traces.retrieved_cases in both the streaming and non-streaming
+    // paths.
+    let retrievedForTrace: Array<{ id: string; similarity: number }> | null = null
+    const ragEnabled = (Deno.env.get('DIAGNOSTIC_RAG_ENABLED') ?? 'false') === 'true'
+    const isDiagnostician =
+      intent === 'diagnostician_hypothesis' || intent === 'diagnostician_final'
+    if (ragEnabled && isDiagnostician) {
+      try {
+        const queryText = buildRetrievalQuery(llmPayload.conversation, llmPayload.media_summary)
+        const matches = await retrieveSimilarCases(
+          admin,
+          queryText,
+          llmPayload.vehicle,
+          RAG_MATCH_COUNT
+        )
+        if (matches.length) {
+          // The model sees case content only — drop the internal id. Keep
+          // verified_cause a hint (the prompt frames it as non-authoritative).
+          ;(llmPayload as Record<string, unknown>).similar_cases = matches.map((m) => ({
+            customer_verbatim: m.customer_verbatim,
+            component_normalized: m.component_normalized,
+            verified_cause: m.verified_cause,
+            urgency: m.urgency,
+            vehicle: [m.vehicle_year, m.vehicle_make, m.vehicle_model].filter(Boolean).join(' '),
+            similarity: Number((m.similarity ?? 0).toFixed(3)),
+          }))
+          retrievedForTrace = matches.map((m) => ({
+            id: m.id,
+            similarity: Number((m.similarity ?? 0).toFixed(4)),
+          }))
+        }
+      } catch (err) {
+        console.error('[diagnosticCorpus] retrieval skipped:', err)
+      }
     }
 
     const systemPrompt = loadPrompt(intent)
@@ -230,12 +283,14 @@ Deno.serve(async (req) => {
         systemPrompt,
         llmPayload,
         hint,
-        spent
+        spent,
+        retrievedForTrace,
+        imageBlocks
       )
     }
 
     const temperature = temperatureForIntent(intent)
-    let call = await callLlm(provider, apiUrl, apiKey, model, systemPrompt, llmPayload, temperature)
+    let call = await callLlm(provider, apiUrl, apiKey, model, systemPrompt, llmPayload, temperature, undefined, imageBlocks)
     let result = schema.safeParse(call.parsed)
 
     if (!result.success) {
@@ -247,7 +302,8 @@ Deno.serve(async (req) => {
         systemPrompt,
         llmPayload,
         temperature,
-        `Your response failed validation: ${formatZodError(result.error)}. Reply with valid JSON matching this schema: ${hint}`
+        `Your response failed validation: ${formatZodError(result.error)}. Reply with valid JSON matching this schema: ${hint}`,
+        imageBlocks
       )
       result = schema.safeParse(call.parsed)
     }
@@ -321,6 +377,7 @@ Deno.serve(async (req) => {
       latency_ms: call.latencyMs,
       input_tokens: call.inputTokens,
       output_tokens: call.outputTokens,
+      retrieved_cases: retrievedForTrace,
     })
     EdgeRuntime.waitUntil(
       insertTrace.then(() => {}).catch((err) => console.error('[llm_traces] insert failed', err))
@@ -434,7 +491,8 @@ async function callLlm(
   systemPrompt: string,
   userPayload: unknown,
   temperature: number,
-  retryNote?: string
+  retryNote?: string,
+  imageBlocks: AnthropicImageBlock[] = []
 ): Promise<LlmCallResult> {
   const userContent = retryNote
     ? JSON.stringify({ ...(userPayload as object), validation_error: retryNote })
@@ -448,6 +506,12 @@ async function callLlm(
   const startedAt = Date.now()
 
   if (provider === 'anthropic') {
+    // With attached photos/frames, the user turn becomes a content array: the
+    // JSON payload as text plus one image block per photo, so the model sees
+    // the evidence. With no images we keep the plain string form unchanged.
+    const anthropicContent: unknown = imageBlocks.length
+      ? [{ type: 'text', text: userContent }, ...imageBlocks]
+      : userContent
     const res = await fetch(apiUrl, {
       method: 'POST',
       headers: {
@@ -459,7 +523,7 @@ async function callLlm(
         model,
         max_tokens: ANTHROPIC_MAX_TOKENS,
         system: systemPrompt,
-        messages: [{ role: 'user', content: userContent }],
+        messages: [{ role: 'user', content: anthropicContent }],
       }),
     })
 
@@ -686,7 +750,7 @@ function finalizeBrief(
 
   const { generalText, warningLightsText } = buildSafetyHaystacks(ctx.conversation)
   const mediaText = ctx.mediaSummary
-    .filter((m) => m.kind === 'text' && typeof m.text_content === 'string')
+    .filter((m) => (m.kind === 'text' || m.kind === 'audio') && typeof m.text_content === 'string')
     .map((m) => m.text_content)
     .join(' ')
   const haystack = `${generalText} ${mediaText}`
@@ -787,7 +851,9 @@ function streamDiagnosticianFinal(
   systemPrompt: string,
   userPayload: Record<string, unknown>,
   hint: string,
-  spentBeforeCall: number
+  spentBeforeCall: number,
+  retrievedForTrace: Array<{ id: string; similarity: number }> | null = null,
+  imageBlocks: AnthropicImageBlock[] = []
 ): Response {
   const encoder = new TextEncoder()
   let lastPartialKey = ''
@@ -830,6 +896,7 @@ function streamDiagnosticianFinal(
           latency_ms: Date.now() - streamStartedAt,
           input_tokens: fields.inputTokens,
           output_tokens: fields.outputTokens,
+          retrieved_cases: retrievedForTrace,
         })
         EdgeRuntime.waitUntil(
           insertPromise.then(() => {}).catch((err) => console.error('[llm_traces] insert failed', err))
@@ -837,13 +904,16 @@ function streamDiagnosticianFinal(
       }
 
       try {
+        const anthropicContent: unknown = imageBlocks.length
+          ? [{ type: 'text', text: initialUserContent }, ...imageBlocks]
+          : initialUserContent
         const requestBody =
           provider === 'anthropic'
             ? {
                 model,
                 max_tokens: ANTHROPIC_MAX_TOKENS,
                 system: systemPrompt,
-                messages: [{ role: 'user', content: initialUserContent }],
+                messages: [{ role: 'user', content: anthropicContent }],
                 stream: true,
               }
             : {
@@ -962,7 +1032,8 @@ function streamDiagnosticianFinal(
             systemPrompt,
             userPayload,
             DIAGNOSTICIAN_TEMPERATURE,
-            `Your response failed validation: ${formatZodError(result.error)}. Reply with valid JSON matching this schema: ${hint}`
+            `Your response failed validation: ${formatZodError(result.error)}. Reply with valid JSON matching this schema: ${hint}`,
+            imageBlocks
           )
           parsed = retryCall.parsed
           result = FinalBriefSchema.safeParse(parsed)
@@ -1148,20 +1219,113 @@ async function canCallLlm(
   return false
 }
 
-function buildMediaSummary(media: Array<Record<string, unknown>>) {
-  return media.map((m) => {
+type MediaSummaryEntry = {
+  kind: string
+  media_id?: unknown
+  text_content?: string
+  duration_seconds?: unknown
+}
+
+function buildMediaSummary(media: Array<Record<string, unknown>>): MediaSummaryEntry[] {
+  return media.map((m): MediaSummaryEntry => {
     if (m.kind === 'text') {
-      return { kind: 'text', text_content: m.text_content }
+      return { kind: 'text', text_content: m.text_content as string | undefined }
     }
     if (m.kind === 'audio') {
-      return {
+      // text_content, when present, is the Whisper transcript of the recording
+      // (see transcribeAudioMedia) — surfacing it lets the model reason from
+      // what was actually said, not just "an audio clip exists".
+      const entry: MediaSummaryEntry = {
         kind: 'audio',
         duration_seconds: m.duration_seconds ?? undefined,
         media_id: m.id,
       }
+      if (typeof m.text_content === 'string' && m.text_content.trim()) {
+        entry.text_content = m.text_content
+      }
+      return entry
     }
-    return { kind: m.kind, media_id: m.id }
+    return { kind: m.kind as string, media_id: m.id }
   })
+}
+
+// Image content blocks for the Anthropic Messages API. Photos (and video
+// frames, which are uploaded as kind:'photo') are sent to the model as vision
+// blocks via their signed URLs, so it can actually see the evidence instead of
+// only being told a photo exists. Anthropic fetches the URL server-side.
+const SUPPORTED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
+const MAX_IMAGE_BLOCKS = 8
+
+type AnthropicImageBlock = { type: 'image'; source: { type: 'url'; url: string } }
+
+function buildImageBlocks(media: Array<Record<string, unknown>>): AnthropicImageBlock[] {
+  const blocks: AnthropicImageBlock[] = []
+  for (const m of media) {
+    if (blocks.length >= MAX_IMAGE_BLOCKS) break
+    if (m.kind !== 'photo') continue
+    const mime = typeof m.mime_type === 'string' ? m.mime_type : ''
+    const url = typeof m.signed_url === 'string' ? m.signed_url : ''
+    if (!url || !SUPPORTED_IMAGE_MIME.has(mime)) continue
+    blocks.push({ type: 'image', source: { type: 'url', url } })
+  }
+  return blocks
+}
+
+// Whisper transcription for audio clips. Claude has no audio input, so we
+// transcribe server-side and persist the result to intake_media.text_content —
+// making it a one-time cost per clip (subsequent LLM calls in the same intake
+// reuse the stored transcript). Fail-open: any error leaves the clip
+// untranscribed and never blocks the LLM call. Uses the OpenAI key that already
+// exists for the diagnosis rollback path.
+const WHISPER_URL = 'https://api.openai.com/v1/audio/transcriptions'
+
+function audioExtForMime(mime: unknown): string {
+  const m = typeof mime === 'string' ? mime : ''
+  if (m.includes('webm')) return 'webm'
+  if (m.includes('mp4') || m.includes('m4a')) return 'mp4'
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3'
+  if (m.includes('wav')) return 'wav'
+  if (m.includes('ogg')) return 'ogg'
+  return 'webm'
+}
+
+async function transcribeAudioMedia(
+  admin: SupabaseClient,
+  openaiKey: string | undefined,
+  media: Array<Record<string, unknown>>
+): Promise<void> {
+  if (!openaiKey) return
+  for (const m of media) {
+    if (m.kind !== 'audio') continue
+    if (typeof m.text_content === 'string' && m.text_content.trim()) continue
+    const storagePath = typeof m.storage_path === 'string' ? m.storage_path : ''
+    if (!storagePath) continue
+    try {
+      const { data, error } = await admin.storage.from('intake-media').download(storagePath)
+      if (error || !data) continue
+      const form = new FormData()
+      form.append('file', data, `audio.${audioExtForMime(m.mime_type)}`)
+      form.append('model', 'whisper-1')
+      const res = await fetch(WHISPER_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${openaiKey}` },
+        body: form,
+      })
+      if (!res.ok) {
+        console.error(`[whisper] transcription failed ${res.status}: ${await res.text()}`)
+        continue
+      }
+      const json = await res.json()
+      const text = typeof json.text === 'string' ? json.text.trim() : ''
+      if (!text) continue
+      // Mutate in place so the buildMediaSummary call below picks it up this
+      // request, and persist so future requests skip re-transcription.
+      m.text_content = text
+      await admin.from('intake_media').update({ text_content: text }).eq('id', m.id)
+    } catch (err) {
+      console.error('[whisper] transcription skipped:', err)
+    }
+  }
 }
 
 async function fetchIntakeBundle(admin: SupabaseClient, intakeId: string) {

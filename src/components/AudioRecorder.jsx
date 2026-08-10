@@ -147,7 +147,8 @@ export default function AudioRecorder({ onCapture, onChange }) {
         </div>
       )}
       <p className="mt-3 text-xs text-text-mute">
-        Uploads are private to you and the shop you send this brief to.
+        Automated sound analysis is coming soon — for now your clip is saved and shared
+        with your mechanic. Uploads are private to you and the shop you send this brief to.
       </p>
     </div>
   )

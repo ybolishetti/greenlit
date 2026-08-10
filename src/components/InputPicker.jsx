@@ -1,7 +1,7 @@
 import { Mic, Video, Camera, MessageSquareText } from 'lucide-react'
 
 const OPTIONS = [
-  { id: 'audio', icon: Mic, label: 'Record audio', desc: 'Capture the sound in your browser' },
+  { id: 'audio', icon: Mic, label: 'Record audio', desc: 'Capture the sound — automated analysis coming soon' },
   { id: 'video', icon: Video, label: 'Record video', desc: 'Show the problem in motion' },
   { id: 'photo', icon: Camera, label: 'Take a photo', desc: 'Dashboard lights, leaks, damage' },
   { id: 'text', icon: MessageSquareText, label: 'Describe it', desc: 'Type what you notice in your own words' },
