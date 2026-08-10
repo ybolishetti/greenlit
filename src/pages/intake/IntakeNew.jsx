@@ -8,6 +8,7 @@ import VideoRecorder from '../../components/VideoRecorder'
 import PhotoUpload from '../../components/PhotoUpload'
 import ErrorBanner from '../../components/ErrorBanner'
 import { createIntake, uploadMedia, appendMessage, listSavedVehicles, createSavedVehicle } from '../../lib/db'
+import { extractVideoFrames } from '../../lib/intake/videoFrames'
 import { isStubMode } from '../../lib/ai/client'
 import { useAuth } from '../../context/AuthContext'
 
@@ -91,6 +92,17 @@ export default function IntakeNew() {
           kind: 'video',
           file: new File([videoBlob], `recording.${ext}`, { type: videoBlob.type || 'video/webm' }),
         })
+        // The model can't watch video, so also sample a few still frames and
+        // upload them as photos for the Diagnostician to actually see. The raw
+        // video above stays for the mechanic. Best-effort — never block intake.
+        try {
+          const frames = await extractVideoFrames(videoBlob, { maxFrames: 3 })
+          for (const frame of frames) {
+            await uploadMedia(intake.id, { kind: 'photo', file: frame })
+          }
+        } catch (frameErr) {
+          console.error('Video frame extraction failed:', frameErr)
+        }
       } else if (modality === 'photo' && photoFiles?.length) {
         for (const file of photoFiles) {
           await uploadMedia(intake.id, { kind: 'photo', file })

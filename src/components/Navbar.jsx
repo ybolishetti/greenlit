@@ -39,6 +39,9 @@ export default function Navbar() {
           <Logo />
         </Link>
         <nav className="flex items-center gap-6 text-sm text-white/70 sm:gap-8">
+          <Link to="/faq" className="hidden hover:text-white transition-colors sm:inline">
+            FAQ
+          </Link>
           {!isShopStaff && (
             <Link to="/for-shops" className="hidden hover:text-white transition-colors sm:inline">
               For shops
